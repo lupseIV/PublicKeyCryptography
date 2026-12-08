@@ -1,0 +1,2 @@
+# generated keys are never committed (private key!)
+*.json
