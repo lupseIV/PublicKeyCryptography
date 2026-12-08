@@ -167,7 +167,160 @@ class TestKeygen(unittest.TestCase):
                 load_private_key(sk_path)
 
 
-# TODO (B): tests for cramer_shoup.py (encrypt/decrypt round trip, tampered ciphertext rejected)
+"""
+test_part_b.py  -  Member B's tests (B1-B8, test cases T1, T5-T8 of the plan).
+Run with:   python -m unittest test_part_b -v
+"""
+
+import json
+import os
+import tempfile
+import unittest
+
+from cramer_shoup import (H, encrypt, encrypt_block, decrypt, decrypt_block,
+                          validate_ciphertext, save_ciphertext, load_ciphertext)
+from keygen import generate_keys
+
+# Test group from the team plan, section 3.5
+TEST_P = 14170049107003622843
+TEST_Q = 7085024553501811421
+TEST_G1 = 9
+TEST_G2 = 25
+
+
+def make_test_keys(x1=11, x2=22, y1=33, y2=44, z=55):
+    """Build a key pair in the fixed test group (no prime generation needed)."""
+    p = TEST_P
+    pk = {"p": p, "q": TEST_Q, "g1": TEST_G1, "g2": TEST_G2,
+          "c": (pow(TEST_G1, x1, p) * pow(TEST_G2, x2, p)) % p,
+          "d": (pow(TEST_G1, y1, p) * pow(TEST_G2, y2, p)) % p,
+          "h": pow(TEST_G1, z, p)}
+    sk = {"p": p, "q": TEST_Q, "x1": x1, "x2": x2, "y1": y1, "y2": y2, "z": z}
+    return pk, sk
+
+
+class TestHash(unittest.TestCase):              # B1
+    def test_deterministic_and_in_range(self):
+        a = H(1, 2, 3, TEST_Q)
+        self.assertEqual(a, H(1, 2, 3, TEST_Q))
+        self.assertTrue(0 <= a < TEST_Q)
+        self.assertNotEqual(H(1, 2, 3, TEST_Q), H(1, 2, 4, TEST_Q))
+
+
+class TestEncryptDecrypt(unittest.TestCase):    # B2, B4, B5
+    def setUp(self):
+        self.pk, self.sk = make_test_keys()
+
+    def test_round_trip(self):
+        for text in ["HELLO WORLD", "A", "Z", "ATTACK AT DAWN",
+                     "THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG"]:
+            self.assertEqual(decrypt(self.sk, self.pk, encrypt(self.pk, text)), text)
+
+    def test_lowercase_is_normalised(self):
+        self.assertEqual(decrypt(self.sk, self.pk, encrypt(self.pk, "attack at dawn")),
+                         "ATTACK AT DAWN")
+
+    def test_encryption_is_randomised(self):    # T5
+        c1 = encrypt(self.pk, "HELLO")
+        c2 = encrypt(self.pk, "HELLO")
+        self.assertNotEqual(c1, c2)
+        self.assertEqual(decrypt(self.sk, self.pk, c1), "HELLO")
+        self.assertEqual(decrypt(self.sk, self.pk, c2), "HELLO")
+
+    def test_invalid_plaintext(self):
+        for bad in ["abc1", "hi!", "țară", "", "   "]:
+            with self.assertRaises(ValueError):
+                encrypt(self.pk, bad)
+
+    def test_block_level(self):
+        M = 4                                   # 2^2, a quadratic residue
+        block = encrypt_block(self.pk, M)
+        self.assertEqual(decrypt_block(self.sk, self.pk, block), M)
+
+
+class TestTampering(unittest.TestCase):         # B4, T6, T8
+    def setUp(self):
+        self.pk, self.sk = make_test_keys()
+        self.ct = encrypt(self.pk, "SECRET MESSAGE")
+
+    def test_each_component_changed(self):
+        p = self.pk["p"]
+        for idx in range(4):
+            for change in (lambda x: x + 1, lambda x: (x * TEST_G1) % p):
+                block = list(self.ct[0])
+                block[idx] = change(block[idx])
+                with self.assertRaises(ValueError):
+                    decrypt(self.sk, self.pk, [block] + self.ct[1:])
+
+    def test_wrong_private_key(self):
+        _, other_sk = make_test_keys(x1=1, x2=2, y1=3, y2=4, z=5)
+        with self.assertRaises(ValueError):
+            decrypt(other_sk, self.pk, self.ct)
+
+
+class TestCiphertextValidation(unittest.TestCase):   # B3, T7
+    def setUp(self):
+        self.pk, _ = make_test_keys()
+        self.good = list(encrypt(self.pk, "HI")[0])
+
+    def assertRejected(self, ct):
+        with self.assertRaises(ValueError):
+            validate_ciphertext(self.pk, ct)
+
+    def test_valid(self):
+        self.assertEqual(validate_ciphertext(self.pk, [self.good]), [tuple(self.good)])
+
+    def test_bad_structure(self):
+        self.assertRejected([])
+        self.assertRejected("not a list")
+        self.assertRejected(None)
+        self.assertRejected([self.good[:3]])
+        self.assertRejected([self.good + [1]])
+        self.assertRejected({"no_blocks": []})
+
+    def test_bad_values(self):
+        p = self.pk["p"]
+        for bad in ["123", 0, -5, p, p + 10, True, 1.5, p - 1]:   # p-1 is not a QR
+            block = list(self.good)
+            block[0] = bad
+            self.assertRejected([block])
+
+
+class TestFiles(unittest.TestCase):             # B6
+    def setUp(self):
+        self.pk, self.sk = make_test_keys()
+        self.tmp = tempfile.mkdtemp()
+
+    def test_save_load_round_trip(self):
+        path = os.path.join(self.tmp, "ct.json")
+        save_ciphertext(encrypt(self.pk, "FILE TEST"), path)
+        self.assertEqual(decrypt(self.sk, self.pk, load_ciphertext(path)), "FILE TEST")
+
+    def test_corrupt_files(self):
+        path = os.path.join(self.tmp, "bad.json")
+        for content in ["{not json", "[1, 2, 3]", json.dumps({"blocks": 5})]:
+            with open(path, "w") as f:
+                f.write(content)
+            with self.assertRaises(ValueError):
+                load_ciphertext(path)
+        with self.assertRaises(ValueError):
+            load_ciphertext(os.path.join(self.tmp, "missing.json"))
+
+
+class TestIntegrationWithKeygen(unittest.TestCase):    # T1 with Member A's keys
+    def test_generated_keys(self):
+        pk, sk = generate_keys(64)
+        self.assertEqual(decrypt(sk, pk, encrypt(pk, "HELLO WORLD")), "HELLO WORLD")
+
+    def test_256_bit_keys(self):
+        pk, sk = generate_keys(256)
+        text = "A LONGER MESSAGE THAT NEEDS MORE THAN ONE BLOCK AT ALL KEY SIZES " * 2
+        self.assertEqual(decrypt(sk, pk, encrypt(pk, text)), text.rstrip())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+
 
 
 if __name__ == "__main__":
